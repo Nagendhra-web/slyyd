@@ -1,0 +1,22 @@
+[package]
+name = "slyyd-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+slyyd = { path = "../crates/slyyd" }
+
+[[bin]]
+name = "jsonl"
+path = "fuzz_targets/jsonl.rs"
+test = false
+doc = false
+
+# Its own workspace, so the nightly-only fuzz build never touches the main
+# lockfile or the size gate.
+[workspace]

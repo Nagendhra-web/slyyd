@@ -14,3 +14,7 @@ path = "src/main.rs"
 # and already fuzzed upstream. Everything else - TLS, WebSocket framing, SHA-1,
 # base64, threads - is the OS's or ours, so the gate stays reachable.
 httparse = "1"
+# The JSON codec shared with Haven (ADR 0013, spec "Size budget"): no serde,
+# depth and member limits, already fuzzed in slyy-haven/fuzz. Pinned to a
+# commit so a Haven change reaches slyyd only through a reviewed bump.
+haven-core = { git = "https://github.com/mySlyy/slyy-haven", rev = "387e4cc8788e7ec5eb24af96ef7113ff60ebcd42" }

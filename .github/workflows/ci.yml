@@ -60,3 +60,50 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses
+
+  # slyyd P5: the parts of pi's RPC mode slyyd builds on, checked against each
+  # pi version listed here. Upgrading pi means adding its version, getting this
+  # green, then swapping the package (ADR 0012). 1.8.0 is the pin in
+  # docs/slyyd/spec.md; 1.10.0 is the newest release.
+  pi-contract:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["1.8.0", "1.10.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pi ${{ matrix.pi }}
+        run: npm install --global --ignore-scripts "@earendil-works/pi-coding-agent@${{ matrix.pi }}"
+      - name: Contract test
+        env:
+          SLYYD_PI_BIN: pi
+        run: |
+          pi --version
+          cargo test -p slyyd --test pi_contract
+
+  # Hand-written parsers on a trust boundary get a fuzz target (CLAUDE.md).
+  # Same setup as slyy-haven: a pinned nightly for fuzzing only.
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-15
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz (30 s per target)
+        run: |
+          set -euo pipefail
+          cd fuzz
+          for t in jsonl; do
+            # The prebuilt cargo-fuzz is a musl binary and would default to
+            # musl, which the sanitizer does not support: name the target.
+            cargo +nightly-2026-11-15 fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=30
+          done

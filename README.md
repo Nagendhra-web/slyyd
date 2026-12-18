@@ -33,6 +33,7 @@ perimeter's specification, and only the I/O was rewritten for threads:
 | `handshake.rs`, `config.rs`, `throttle.rs` | host-core gateway mode, unchanged but for the binary name and one test |
 | `crypto.rs`, `ws.rs` | new: SHA-1, base64 and the slice of RFC 6455 a text-only relay needs, replacing tungstenite |
 | `relay.rs`, `main.rs` | rewritten: threads and blocking sockets instead of tokio and `select!` |
+| `jsonl.rs`, `pi_rpc.rs` | new: the transport the `pi` supervisor will use (spec P3), with a contract test against real pi (spec P5); the binary does not use them yet |
 
 **Measured, not estimated:** 384,704 B — 37% of the 1000 kB gate. ADR 0013
 projected 2.5–4 MB had the async stack been kept, which is why it was not.
@@ -68,6 +69,10 @@ change it in the hub first (hub ADR 0002).
 cargo build --release          # target/release/slyyd
 scripts/size-check.sh target/release/slyyd    # the 1000 kB gate
 cargo test --workspace
+
+# pi RPC contract test (spec P5). Without SLYYD_PI_BIN it skips itself.
+# Point it at a pi on PATH, or at a local install's dist/bundle/cli.js.
+SLYYD_PI_BIN=pi cargo test -p slyyd --test pi_contract
 ```
 
 Licensed under the [GNU LGPL-3.0-or-later](LICENSE), inherited from PI-Desktop

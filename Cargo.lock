@@ -3,6 +3,11 @@
 version = 4
 
 [[package]]
+name = "haven-core"
+version = "0.1.0"
+source = "git+https://github.com/mySlyy/slyy-haven?rev=387e4cc8788e7ec5eb24af96ef7113ff60ebcd42#387e4cc8788e7ec5eb24af96ef7113ff60ebcd42"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12,5 +17,6 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 name = "slyyd"
 version = "0.1.0"
 dependencies = [
+ "haven-core",
  "httparse",
 ]
