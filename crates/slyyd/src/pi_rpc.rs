@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -37,6 +37,11 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `compact` answers after the model has written the summary.
 pub const COMPACT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Bytes of events read from pi but not yet taken by `next_event`. pi does not
+/// wait for us, so without a cap a flood on its stdout, or a supervisor that
+/// stopped reading, would grow slyyd without limit. Four full-size records.
+pub const MAX_QUEUED_BYTES: usize = 4 * jsonl::MAX_RECORD_BYTES;
 
 /// How much of pi's stderr is kept for a crash report. It is never logged as
 /// is, since it can quote prompts or tool output (slyyd Q2).
@@ -54,6 +59,10 @@ pub enum Error {
     Rejected(String),
     /// pi answered with something this client does not know how to read.
     Protocol(&'static str),
+    /// More than `MAX_QUEUED_BYTES` of events were waiting, so the client
+    /// stopped reading pi. Events queued before that are still delivered;
+    /// after them this pi is unusable and should be restarted.
+    Overflow,
 }
 
 impl fmt::Display for Error {
@@ -64,6 +73,7 @@ impl fmt::Display for Error {
             Error::Exited => f.write_str("pi has exited"),
             Error::Rejected(why) => write!(f, "pi refused the command: {why}"),
             Error::Protocol(what) => write!(f, "unexpected pi response: {what}"),
+            Error::Overflow => f.write_str("pi's events were not read fast enough"),
         }
     }
 }
@@ -98,17 +108,35 @@ pub struct Cleared {
     pub follow_up: Vec<String>,
 }
 
-/// Callers waiting for a response, by command id. `None` once stdout has
-/// closed, so a late caller fails at once instead of waiting out its deadline.
-type Waiters = Mutex<Option<HashMap<String, Sender<Value>>>>;
+/// What the stdout thread and the callers share.
+#[derive(Default)]
+struct Shared {
+    /// Callers waiting for a response, by command id. `None` once reading has
+    /// stopped, so a late caller fails at once instead of waiting out its
+    /// deadline.
+    waiters: Mutex<Option<HashMap<String, Sender<Value>>>>,
+    dropped: AtomicU64,
+    /// Bytes sitting in the event channel.
+    queued: AtomicUsize,
+    overflowed: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            waiters: Mutex::new(Some(HashMap::new())),
+            ..Shared::default()
+        }
+    }
+}
 
 pub struct Pi {
     child: Child,
     stdin: Mutex<Option<ChildStdin>>,
-    waiters: Arc<Waiters>,
-    events: Mutex<Receiver<Value>>,
+    shared: Arc<Shared>,
+    /// Each event with its size in bytes, for the `queued` count.
+    events: Mutex<Receiver<(Value, usize)>>,
     next_id: AtomicU64,
-    dropped: Arc<AtomicU64>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -127,20 +155,19 @@ impl Pi {
         let pi = Pi {
             child,
             stdin: Mutex::new(stdin),
-            waiters: Arc::new(Mutex::new(Some(HashMap::new()))),
+            shared: Arc::new(Shared::new()),
             events: Mutex::new(rx),
             next_id: AtomicU64::new(1),
-            dropped: Arc::default(),
             stderr_tail: Arc::default(),
         };
         // From here on an early return drops `pi`, and Drop kills the child.
         let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
             return Err(io::Error::other("pi started without piped stdio"));
         };
-        let (waiters, dropped) = (pi.waiters.clone(), pi.dropped.clone());
+        let shared = pi.shared.clone();
         thread::Builder::new()
             .name("pi-stdout".into())
-            .spawn(move || route(stdout, &waiters, &tx, &dropped))?;
+            .spawn(move || route(stdout, &shared, &tx, MAX_QUEUED_BYTES))?;
         let tail = pi.stderr_tail.clone();
         thread::Builder::new()
             .name("pi-stderr".into())
@@ -160,9 +187,9 @@ impl Pi {
         members.insert(0, ("id".to_string(), Value::str(id.as_str())));
 
         let (tx, rx) = mpsc::channel();
-        match lock(&self.waiters).as_mut() {
+        match lock(&self.shared.waiters).as_mut() {
             Some(waiting) => waiting.insert(id.clone(), tx),
-            None => return Err(Error::Exited),
+            None => return Err(self.stopped()),
         };
         if let Err(e) = self.send(&Value::Obj(members)) {
             self.forget(&id);
@@ -174,7 +201,7 @@ impl Pi {
                 self.forget(&id);
                 return Err(Error::Timeout);
             }
-            Err(RecvTimeoutError::Disconnected) => return Err(Error::Exited),
+            Err(RecvTimeoutError::Disconnected) => return Err(self.stopped()),
         };
         match response.get("success").and_then(Value::as_bool) {
             Some(true) => Ok(response.take("data").unwrap_or(Value::Null)),
@@ -201,12 +228,14 @@ impl Pi {
     /// The next event (or other record that is not an answer to `request`),
     /// in the order pi wrote them.
     pub fn next_event(&self, timeout: Duration) -> Result<Value, Error> {
-        lock(&self.events)
-            .recv_timeout(timeout)
-            .map_err(|e| match e {
-                RecvTimeoutError::Timeout => Error::Timeout,
-                RecvTimeoutError::Disconnected => Error::Exited,
-            })
+        match lock(&self.events).recv_timeout(timeout) {
+            Ok((event, size)) => {
+                self.shared.queued.fetch_sub(size, Ordering::Relaxed);
+                Ok(event)
+            }
+            Err(RecvTimeoutError::Timeout) => Err(Error::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(self.stopped()),
+        }
     }
 
     /// Start a run, or queue the message on the running one. RACP `turn/start`.
@@ -310,7 +339,7 @@ impl Pi {
     /// stdout records thrown away because they were too long, not UTF-8, not
     /// JSON, or cut off. Content-free, so fit for metrics (slyyd R3).
     pub fn dropped_records(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.shared.dropped.load(Ordering::Relaxed)
     }
 
     /// The last few KB pi wrote to stderr. May quote content: keep it out of
@@ -342,8 +371,17 @@ impl Pi {
     }
 
     fn forget(&self, id: &str) {
-        if let Some(waiting) = lock(&self.waiters).as_mut() {
+        if let Some(waiting) = lock(&self.shared.waiters).as_mut() {
             waiting.remove(id);
+        }
+    }
+
+    /// Why nothing more will come from pi.
+    fn stopped(&self) -> Error {
+        if self.shared.overflowed.load(Ordering::Relaxed) {
+            Error::Overflow
+        } else {
+            Error::Exited
         }
     }
 }
@@ -396,23 +434,25 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-/// The stdout loop. Runs until pi closes stdout, then fails every caller still
-/// waiting for a response.
-fn route(stdout: impl Read, waiters: &Waiters, events: &Sender<Value>, dropped: &AtomicU64) {
+/// The stdout loop. Runs until pi closes stdout or more than `budget` bytes of
+/// events are waiting, then fails every caller still waiting for a response.
+/// Stopping on the budget closes our end of the pipe, so pi's next write
+/// fails and it does not sit blocked forever.
+fn route(stdout: impl Read, shared: &Shared, events: &Sender<(Value, usize)>, budget: usize) {
     let mut reader = jsonl::Reader::new(stdout);
     loop {
-        let record = match reader.next_record() {
-            Ok(Some(line)) => json::parse(&line).ok(),
+        let (record, size) = match reader.next_record() {
+            Ok(Some(line)) => (json::parse(&line).ok(), line.len()),
             Ok(None) | Err(jsonl::Error::Io(_)) => break,
-            Err(_) => None,
+            Err(_) => (None, 0),
         };
         let Some(record) = record else {
-            dropped.fetch_add(1, Ordering::Relaxed);
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         if record_type(&record) == "response" {
             if let Some(id) = record.get("id").and_then(Value::as_str) {
-                let waiter = lock(waiters).as_mut().and_then(|w| w.remove(id));
+                let waiter = lock(&shared.waiters).as_mut().and_then(|w| w.remove(id));
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(record);
                 }
@@ -420,11 +460,17 @@ fn route(stdout: impl Read, waiters: &Waiters, events: &Sender<Value>, dropped: 
                 continue;
             }
         }
-        // If the `Pi` is gone there is nobody to tell, but pi still needs its
-        // stdout drained until it exits.
-        let _ = events.send(record);
+        if shared.queued.fetch_add(size, Ordering::Relaxed) + size > budget {
+            shared.overflowed.store(true, Ordering::Relaxed);
+            break;
+        }
+        if events.send((record, size)).is_err() {
+            // The `Pi` is gone, so nobody reads these, but pi still needs its
+            // stdout drained until it exits.
+            shared.queued.fetch_sub(size, Ordering::Relaxed);
+        }
     }
-    lock(waiters).take();
+    lock(&shared.waiters).take();
 }
 
 fn keep_tail(mut stderr: impl Read, tail: &Mutex<Vec<u8>>) {
@@ -459,23 +505,66 @@ mod tests {
         stdout: &[u8],
         waiting_on: &[&str],
     ) -> (Vec<(String, Value)>, Vec<Value>, u64, bool) {
-        let waiters: Waiters = Mutex::new(Some(HashMap::new()));
+        let (answered, events, shared) = route_with_budget(stdout, waiting_on, MAX_QUEUED_BYTES);
+        let closed = lock(&shared.waiters).is_none();
+        (answered, events, shared.dropped.into_inner(), closed)
+    }
+
+    fn route_with_budget(
+        stdout: &[u8],
+        waiting_on: &[&str],
+        budget: usize,
+    ) -> (Vec<(String, Value)>, Vec<Value>, Shared) {
+        let shared = Shared::new();
         let mut answers = Vec::new();
         for id in waiting_on {
             let (tx, rx) = mpsc::channel();
-            lock(&waiters).as_mut().unwrap().insert(id.to_string(), tx);
+            lock(&shared.waiters)
+                .as_mut()
+                .unwrap()
+                .insert(id.to_string(), tx);
             answers.push((id.to_string(), rx));
         }
         let (tx, rx) = mpsc::channel();
-        let dropped = AtomicU64::new(0);
-        route(stdout, &waiters, &tx, &dropped);
+        route(stdout, &shared, &tx, budget);
         drop(tx);
         let answered = answers
             .into_iter()
             .filter_map(|(id, rx)| rx.try_recv().ok().map(|v| (id, v)))
             .collect();
-        let closed = lock(&waiters).is_none();
-        (answered, rx.iter().collect(), dropped.into_inner(), closed)
+        (
+            answered,
+            rx.iter().map(|(event, _)| event).collect(),
+            shared,
+        )
+    }
+
+    #[test]
+    fn events_past_the_budget_stop_the_reader() {
+        let event = r#"{"type":"message_update"}"#;
+        let stdout = format!("{event}\n{event}\n{event}\n");
+        // Room for two events, not three.
+        let (_, events, shared) = route_with_budget(stdout.as_bytes(), &["7"], 2 * event.len());
+        assert_eq!(events.len(), 2);
+        assert!(shared.overflowed.load(Ordering::Relaxed));
+        assert!(
+            lock(&shared.waiters).is_none(),
+            "a caller waiting on a response must be failed, not left to time out"
+        );
+    }
+
+    #[test]
+    fn responses_do_not_count_against_the_budget() {
+        let stdout = concat!(
+            r#"{"id":"1","type":"response","command":"get_state","success":true}"#,
+            "\n",
+            r#"{"type":"turn_start"}"#,
+            "\n",
+        );
+        let (answered, events, shared) = route_with_budget(stdout.as_bytes(), &["1"], 25);
+        assert_eq!(answered.len(), 1);
+        assert_eq!(events.len(), 1);
+        assert!(!shared.overflowed.load(Ordering::Relaxed));
     }
 
     #[test]
